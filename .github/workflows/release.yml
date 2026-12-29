@@ -1,29 +1,43 @@
 name: Release
 
+# Publishes a release for an existing v* tag: validates the tag, requires that CI
+# (ci.yml, job "Build and Test") already passed on the tagged commit, fast-forwards
+# main, creates release/<tag>, rebuilds, builds both apps, and publishes the GitHub
+# release (promoting the draft ci.yml made). Store uploads are still manual.
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Git tag to release (e.g., v1.0.0)'
+        description: 'Git tag to release (e.g., v1.0.0). -dev tags are never released.'
         required: true
         type: string
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 permissions:
   contents: write
+  checks: read
+
+env:
+  # Must match the job name in ci.yml.
+  CI_CHECK_NAME: Build and Test
 
 jobs:
   prepare-release:
     name: Validate Tag & Prepare Release Branch
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     outputs:
       tag_commit: ${{ steps.validate.outputs.tag_commit }}
       tag_name: ${{ steps.validate.outputs.tag_name }}
-      release_branch: ${{ steps.validate.outputs.release_branch }}
+      release_branch: ${{ steps.branches.outputs.release_branch }}
       version_name: ${{ steps.validate.outputs.version_name }}
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
@@ -33,37 +47,76 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
-      - name: Validate Tag, Develop, Main, and Create Release Branch
+      - name: Validate tag
         id: validate
+        env:
+          TAG: ${{ inputs.tag }}
         run: |
-          TAG="${{ github.event.inputs.tag }}"
-          echo "Target tag: $TAG"
-
-          # Fetch remote branches and tags
-          git fetch origin develop:develop main:main --tags
-
-          # 1. Verify tag exists
-          if ! git rev-parse -q --verify "refs/tags/$TAG" > /dev/null; then
-            echo "::error::Tag '$TAG' does not exist in the repository."
+          fail() {
+            echo "::error title=Cannot release ${TAG}::$1"
+            printf '### Release refused: %s\n\n%s\n' "$TAG" "$1" >> "$GITHUB_STEP_SUMMARY"
             exit 1
+          }
+          echo "Target tag: $TAG"
+          git fetch origin --tags --force
+
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            fail "'$TAG' is not a release tag. Tags look like v1.2.3 (or v1.2.3-rc1)."
+          fi
+          if [[ "$TAG" == *-dev ]]; then
+            fail "'$TAG' is a development tag; -dev versions are never released."
+          fi
+          if ! git rev-parse -q --verify "refs/tags/$TAG" > /dev/null; then
+            fail "Tag '$TAG' does not exist in the repository. Create and push it first."
           fi
 
           TAG_COMMIT=$(git rev-list -n 1 "$TAG")
           echo "Tag '$TAG' points to commit: $TAG_COMMIT"
 
-          # 2. Verify tag commit is in develop branch
+          # The build derives its version from the tags on the commit; make sure that is this tag.
+          COMPUTED=$(./scripts/compute-version.sh "$TAG_COMMIT")
+          if [[ "$COMPUTED" != "${TAG#v}" ]]; then
+            fail "Commit ${TAG_COMMIT:0:12} would build as version $COMPUTED, not ${TAG#v}, because it carries other tags (scripts/compute-version.sh prefers the greatest release tag on a commit). Release the tag matching v$COMPUTED, or remove the extra tags."
+          fi
+
+          {
+            echo "tag_commit=$TAG_COMMIT"
+            echo "tag_name=$TAG"
+            echo "version_name=${TAG#v}"
+          } >> "$GITHUB_OUTPUT"
+
+      # Nothing below changes any branch until this passes.
+      - name: Require a passing CI build for the tagged commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          SHA: ${{ steps.validate.outputs.tag_commit }}
+          LABEL: ${{ inputs.tag }}
+          CHECK_NAME: ${{ env.CI_CHECK_NAME }}
+        run: ./.github/scripts/require-passing-build.sh
+
+      - name: Verify develop and main, create release branch
+        id: branches
+        env:
+          TAG: ${{ steps.validate.outputs.tag_name }}
+          TAG_COMMIT: ${{ steps.validate.outputs.tag_commit }}
+        run: |
+          # Fetch remote branches and tags
+          git fetch origin develop main --tags --force
+
+          # 1. Verify tag commit is in develop branch
           if ! git merge-base --is-ancestor "$TAG_COMMIT" origin/develop; then
             echo "::error::Tag '$TAG' (commit $TAG_COMMIT) is not in the develop branch."
             exit 1
           fi
           echo "Confirmed: Tag '$TAG' is in develop branch."
 
-          # 3. Verify tag commit is in main, or fast-forward merge it to main
+          # 2. Verify tag commit is in main, or fast-forward merge it to main
           if git merge-base --is-ancestor "$TAG_COMMIT" origin/main; then
             echo "Confirmed: Tag '$TAG' is already in main branch."
           else
             echo "Tag '$TAG' is not in main. Attempting fast-forward only merge..."
-            git checkout main
+            git checkout -B main origin/main
             if ! git merge --ff-only "$TAG_COMMIT"; then
               echo "::error::Tag '$TAG' cannot be fast-forward merged into main."
               exit 1
@@ -72,18 +125,12 @@ jobs:
             echo "Successfully fast-forward merged '$TAG' into main."
           fi
 
-          # 4. Create and push the release/v* branch from the tag commit
+          # 3. Create and push the release/v* branch from the tag commit
           RELEASE_BRANCH="release/${TAG}"
           echo "Creating release branch '$RELEASE_BRANCH' from commit $TAG_COMMIT..."
           git checkout -B "$RELEASE_BRANCH" "$TAG_COMMIT"
           git push -u origin "$RELEASE_BRANCH" --force
-
-          VERSION_NAME="${TAG#v}"
-
-          echo "tag_commit=$TAG_COMMIT" >> $GITHUB_OUTPUT
-          echo "tag_name=$TAG" >> $GITHUB_OUTPUT
-          echo "release_branch=$RELEASE_BRANCH" >> $GITHUB_OUTPUT
-          echo "version_name=$VERSION_NAME" >> $GITHUB_OUTPUT
+          echo "release_branch=$RELEASE_BRANCH" >> "$GITHUB_OUTPUT"
 
   android-release:
     name: Android Release Build & Test
@@ -277,3 +324,55 @@ jobs:
           name: ios-release-archive-${{ needs.prepare-release.outputs.tag_name }}
           path: |
             ${{ runner.temp }}/MonsterCards.xcarchive
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [prepare-release, android-release, ios-release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TAG: ${{ needs.prepare-release.outputs.tag_name }}
+      VERSION: ${{ needs.prepare-release.outputs.version_name }}
+
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare-release.outputs.tag_commit }}
+
+      - name: Prepare release notes from CHANGELOG.md
+        run: |
+          header_version=$(./scripts/changelog.sh get-version 2>/dev/null || true)
+          if [[ "$header_version" != "$VERSION" ]]; then
+            echo "::warning title=CHANGELOG.md header says '${header_version:-missing}'::Releasing ${VERSION}, as tagged. Only the notes under the header are used."
+          fi
+          if ! ./scripts/changelog.sh notes > "$RUNNER_TEMP/release-notes.md" 2> "$RUNNER_TEMP/notes-error.txt"; then
+            echo "::error title=No release notes::$(cat "$RUNNER_TEMP/notes-error.txt")"
+            exit 1
+          fi
+          { echo "### Release notes for $TAG"; echo; cat "$RUNNER_TEMP/release-notes.md"; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Download the Android release files
+        uses: actions/download-artifact@v8
+        with:
+          name: android-release-artifacts-${{ needs.prepare-release.outputs.tag_name }}
+          path: android
+
+      - name: Collect release files
+        run: |
+          mkdir release-files
+          find android -name '*.apk' -exec cp {} "release-files/MonsterCards-$VERSION.apk" \;
+          find android -name '*.aab' -exec cp {} "release-files/MonsterCards-$VERSION.aab" \;
+          ls -l release-files
+
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=(--title "${GITHUB_REPOSITORY#*/} $TAG" --notes-file "$RUNNER_TEMP/release-notes.md")
+          if [[ "$VERSION" == *-* ]]; then flags+=(--prerelease); fi
+          if ! gh release view "$TAG" > /dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --draft "${flags[@]}"
+          fi
+          gh release upload "$TAG" --clobber release-files/*
+          gh release edit "$TAG" --draft=false "${flags[@]}"

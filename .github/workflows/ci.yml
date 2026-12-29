@@ -1,11 +1,20 @@
 name: CI
 
+# "Build and Test" is the status check to require on main and develop. release.yml
+# looks the same check up by name, so keep the two in sync.
 on:
   push:
-    branches:
-      - develop
-    tags:
-      - 'v*'
+    branches: [main, develop]
+    tags: ['v*']
+  pull_request:
+    branches: [main, develop]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
 
 jobs:
   android-ci:
@@ -162,3 +171,91 @@ jobs:
         with:
           name: ios-simulator-app-${{ steps.version.outputs.version_name }}
           path: iOS/build/Build/Products/Debug-iphonesimulator/*.app
+
+  build:
+    name: Build and Test
+    needs: [android-ci, ios-ci]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.project_info.outputs.version }}
+      publish_release: ${{ steps.project_info.outputs.publish_release }}
+
+    steps:
+      - name: Require both platform jobs to pass
+        env:
+          ANDROID: ${{ needs.android-ci.result }}
+          IOS: ${{ needs.ios-ci.result }}
+        run: |
+          echo "Android: $ANDROID, iOS: $IOS"
+          [[ "$ANDROID" == success && "$IOS" == success ]]
+
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # tags are needed to compute the version
+
+      - name: Compute project version
+        id: project_info
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          VERSION=$(./scripts/compute-version.sh --explain)
+          echo "Project version: $VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+          # Only a pushed release tag (v1.2.3 or v1.2.3-rc1, never v*-dev) gets a draft release.
+          PUBLISH=false
+          if [[ "$REF_TYPE" == "tag" ]]; then
+            if [[ "$VERSION" == *-dev ]]; then
+              echo "::notice::$REF_NAME is a development tag; no draft release will be created."
+            elif [[ "$REF_NAME" != "v$VERSION" ]]; then
+              echo "::notice::This commit's version is $VERSION (from another tag), not ${REF_NAME#v}; the run for tag v$VERSION creates that draft release."
+            else
+              PUBLISH=true
+            fi
+          fi
+          echo "publish_release=$PUBLISH" >> "$GITHUB_OUTPUT"
+
+  # Pushing a release tag (v*, but not v*-dev) creates or updates a draft GitHub
+  # release with the notes from CHANGELOG.md. release.yml publishes it later.
+  draft-release:
+    name: Draft GitHub Release
+    needs: build
+    if: needs.build.outputs.publish_release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Create or update the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          state=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            | jq -r --arg tag "$TAG" '.[] | select(.tag_name == $tag) | if .draft then "draft" else "published" end' | head -n1)
+          echo "Existing release for $TAG: ${state:-none}"
+          if [[ "$state" == "published" ]]; then
+            echo "::notice::Release $TAG is already published; leaving it unchanged."
+            exit 0
+          fi
+          header_version=$(./scripts/changelog.sh get-version 2>/dev/null || true)
+          if [[ "$header_version" != "$VERSION" ]]; then
+            echo "::warning title=CHANGELOG.md header says '${header_version:-missing}'::Releasing ${VERSION}, as tagged. Only the notes under the header are used."
+          fi
+          if ! ./scripts/changelog.sh notes > "$RUNNER_TEMP/release-notes.md" 2> "$RUNNER_TEMP/notes-error.txt"; then
+            echo "::error title=No release notes::$(cat "$RUNNER_TEMP/notes-error.txt")"
+            exit 1
+          fi
+          flags=(--draft --title "${GITHUB_REPOSITORY#*/} $TAG" --notes-file "$RUNNER_TEMP/release-notes.md")
+          if [[ "$VERSION" == *-* ]]; then flags+=(--prerelease); fi
+          if [[ "$state" == "draft" ]]; then
+            gh release edit "$TAG" "${flags[@]}"
+          else
+            gh release create "$TAG" --verify-tag "${flags[@]}"
+          fi
