@@ -1,0 +1,10 @@
+{
+  "name": "Monster Cards",
+  "description": "Android and iOS apps for tracking, sharing and viewing 5e monster and NPC stat blocks.",
+  "commands": {
+    "build": "./scripts/env.sh build-all",
+    "test": "./scripts/env.sh test-all",
+    "lint": "./scripts/env.sh lint-all",
+    "clean": "./scripts/env.sh clean-all"
+  }
+}

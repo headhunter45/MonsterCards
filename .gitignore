@@ -13,3 +13,7 @@ __pycache__/
 
 # Open Tasks downloads
 .ot/bin/
+
+# Script logs and machine settings (scripts/env.sh)
+logs/
+scripts/env.local.sh
