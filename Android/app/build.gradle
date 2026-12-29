@@ -14,7 +14,7 @@ def appCenterSecret = appCenterLocalSecret != null ? appCenterLocalSecret : appC
 
 def rawVersionCode = project.findProperty('versionCode') ?: System.getenv('VERSION_CODE') ?: "1"
 def appVersionCode = Integer.parseInt(rawVersionCode.toString())
-def appVersionName = (project.findProperty('versionName') ?: System.getenv('VERSION_NAME') ?: "0.6.0").toString()
+def appVersionName = (project.findProperty('versionName') ?: System.getenv('VERSION_NAME') ?: "0.6.1-dev").toString()
 
 android {
     namespace "com.majinnaibu.monstercards"
