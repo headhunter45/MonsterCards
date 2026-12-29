@@ -10,3 +10,6 @@ thumbs.db
 .worktrees
 __pycache__/
 *.pyc
+
+# Open Tasks downloads
+.ot/bin/
